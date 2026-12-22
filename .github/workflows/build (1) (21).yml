@@ -1,0 +1,120 @@
+name: Build APK from zip
+
+# Как это работает:
+#   1. В корне репозитория лежит проект-архив (.zip, имя любое).
+#   2. При каждом push этого zip (или этого файла) запускается сборка.
+#   3. Workflow сам находит zip, распаковывает его и собирает 10 подписанных APK.
+#   4. Готовые APK: вкладка Releases и Actions > запуск > Artifacts.
+# Обновление приложения = заменить zip в корне репозитория (старый можно удалить).
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '*.zip'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find and unpack the project zip
+        run: |
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "::error::No .zip file in the repo root. Upload the project zip to the main folder (not a subfolder)."
+            exit 1
+          fi
+          # if there are several zips, the highest version in the file name wins
+          ZIP=$(printf '%s\n' "${zips[@]}" | sort -V | tail -n1)
+          echo "Found ${#zips[@]} zip file(s). Using: $ZIP"
+
+          tmp=$(mktemp -d)
+          unzip -q "$ZIP" -d "$tmp" -x '__MACOSX/*'
+
+          # zip with a single wrapper folder or with files at the top level: both work
+          mapfile -t items < <(find "$tmp" -mindepth 1 -maxdepth 1)
+          if [ ${#items[@]} -eq 1 ] && [ -d "${items[0]}" ]; then src="${items[0]}"; else src="$tmp"; fi
+
+          rm -rf build_src
+          mkdir build_src
+          cp -a "$src"/. build_src/
+
+          if ! ls build_src/settings.gradle* >/dev/null 2>&1; then
+            echo "::error::settings.gradle(.kts) not found inside $ZIP. Is this the right project zip?"
+            exit 1
+          fi
+
+      - name: Read version
+        id: ver
+        run: |
+          NAME=0.0.0
+          if [ -f build_src/version.properties ]; then
+            NAME=$(grep '^VERSION_NAME=' build_src/version.properties | cut -d= -f2 | tr -d '\r ')
+          fi
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "tag=v$NAME-build${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # Installs Gradle directly, so no gradle-wrapper.jar is needed
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      # Optional: your own private key (repo Settings > Secrets and variables > Actions).
+      # Without these secrets the signing/release.jks from the zip is used.
+      - name: Use custom keystore if provided
+        env:
+          KS: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          K_ALIAS: ${{ secrets.KEY_ALIAS }}
+          K_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS" ]; then
+            echo "$KS" | base64 -d > "$RUNNER_TEMP/custom.jks"
+            {
+              echo "KEYSTORE_PATH=$RUNNER_TEMP/custom.jks"
+              echo "KEYSTORE_PASSWORD=$KS_PASS"
+              echo "KEY_ALIAS=$K_ALIAS"
+              echo "KEY_PASSWORD=$K_PASS"
+            } >> "$GITHUB_ENV"
+            echo "Using custom keystore"
+          else
+            echo "Using keystore from the zip"
+          fi
+
+      - name: Build all release APKs (mobile + tv, every CPU type)
+        working-directory: build_src
+        run: gradle assembleRelease --parallel --stacktrace
+
+      - name: List APKs
+        run: find build_src/app/build/outputs/apk -name '*.apk' -path '*/release/*' | sort
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apks-v${{ steps.ver.outputs.name }}-build${{ github.run_number }}
+          path: build_src/app/build/outputs/apk/**/release/*.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VER: ${{ steps.ver.outputs.name }}
+        run: |
+          FILES=$(find build_src/app/build/outputs/apk -name '*.apk' -path '*/release/*')
+          gh release create "$TAG" $FILES \
+            --title "$TAG" \
+            --notes "Version $VER, build ${{ github.run_number }}. Install over the existing app to update." \
+          || gh release upload "$TAG" $FILES --clobber
